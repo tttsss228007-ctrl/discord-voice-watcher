@@ -243,7 +243,7 @@ config.toml        настройки
 .env               DISCORD_TOKEN + TELEGRAM_BOT_TOKEN (не коммитить!)
 requirements.txt   зависимости
 start.bat          установка + запуск
-PROMPT.md          контекст для нового чата с агентом (хост, GitHub, грабли)
+PROMPT.md          универсальный промт для агента: GitHub + bothost (любой проект)
 tests/             офлайн-тесты логики (без сети и токенов)
 data/              telegram.json с подписчиками (на хосте — /app/data)
 watcher.log        лог с ротацией
