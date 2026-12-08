@@ -53,8 +53,11 @@ webhook_url = ""
 # Дублирование в Telegram. Работает одновременно с ЛС.
 # Токен/чаты можно не хранить в файле, а задать переменными окружения:
 #   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS (через запятую)
+# auto_subscribe: любой, кто напишет боту /start, автоматически получает
+# уведомления. Список хранится в data/telegram.json и переживает рестарт.
 telegram_bot_token = ""
 telegram_chat_ids = []
+telegram_auto_subscribe = true
 
 # Минимальная пауза между сообщениями, чтобы не ловить 429.
 min_send_interval_seconds = 1.5

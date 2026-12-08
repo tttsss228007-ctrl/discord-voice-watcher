@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html as html_lib
+import json
 import logging
 import logging.handlers
 import os
@@ -79,6 +80,7 @@ class Config:
     webhook_url: str = ""
     telegram_bot_token: str = ""
     telegram_chat_ids: list[str] = field(default_factory=list)
+    telegram_auto_subscribe: bool = True
     min_send_interval_seconds: float = 1.5
 
     log_level: str = "INFO"
@@ -138,6 +140,7 @@ def load_config(path: Path) -> Config:
         webhook_url=str(n.get("webhook_url", "") or "").strip(),
         telegram_bot_token=telegram_token,
         telegram_chat_ids=chat_ids,
+        telegram_auto_subscribe=bool(n.get("telegram_auto_subscribe", True)),
         min_send_interval_seconds=float(n.get("min_send_interval_seconds", 1.5)),
         log_level=str(lg.get("level", "INFO")).upper(),
     )
@@ -211,6 +214,192 @@ class Notification:
         }
 
 
+class TelegramBridge:
+    """Рассылка в Telegram всем, кто написал боту.
+
+    Подписки и offset getUpdates хранятся в JSON, чтобы переживать рестарт.
+    Новый человек просто пишет боту /start — и попадает в рассылку.
+    """
+
+    def __init__(self, token: str, extra_chat_ids: list[str], state_path: Path) -> None:
+        self.token = token
+        self.state_path = state_path
+        self._chats: dict[str, str] = {str(x): "" for x in extra_chat_ids}
+        self._offset = 0
+        self._task: Optional[asyncio.Task] = None
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    # ── подписки ────────────────────────────────────────────────────────────
+    @property
+    def chat_ids(self) -> list[str]:
+        return list(self._chats)
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            log.warning("telegram: не смог прочитать подписки — %s", exc)
+            return
+        for chat_id, name in (data.get("chats") or {}).items():
+            self._chats[str(chat_id)] = str(name or "")
+        self._offset = int(data.get("offset") or 0)
+
+    def save(self) -> None:
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            payload = {"chats": self._chats, "offset": self._offset}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.state_path)
+        except Exception as exc:
+            log.warning("telegram: не смог сохранить подписки — %s", exc)
+
+    # ── жизненный цикл ──────────────────────────────────────────────────────
+    async def start(self, poll: bool = True) -> None:
+        self.load()
+        if poll:
+            self._task = asyncio.create_task(self._poll(), name="telegram")
+        log.info("telegram: подписчиков — %s", len(self._chats))
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        self.save()
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    # ── HTTP ────────────────────────────────────────────────────────────────
+    async def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    async def _api(self, method: str, params: dict, timeout: float = 30) -> dict:
+        session = await self._http()
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        try:
+            async with session.post(
+                url, json=params, timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as response:
+                return await response.json(content_type=None)
+        except Exception as exc:
+            return {"ok": False, "description": f"сеть: {exc}"}
+
+    async def _say(self, chat_id: str, text: str) -> None:
+        await self._api(
+            "sendMessage",
+            {"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+        )
+
+    # ── опрос новых подписчиков ─────────────────────────────────────────────
+    async def _poll(self) -> None:
+        while True:
+            params: dict[str, Any] = {"timeout": 25, "allowed_updates": ["message"]}
+            if self._offset:
+                params["offset"] = self._offset
+            data = await self._api("getUpdates", params, timeout=40)
+
+            if not data.get("ok"):
+                description = str(data.get("description") or "неизвестная ошибка")
+                code = data.get("error_code")
+                log.error("telegram getUpdates: %s", description)
+                if code == 409 or "webhook" in description.lower():
+                    log.error(
+                        "telegram: у бота включён вебхук — опрос новых подписчиков "
+                        "остановлен (сними вебхук, если нужна авто-подписка)"
+                    )
+                    return
+                await asyncio.sleep(10)
+                continue
+
+            advanced = False
+            added = False
+            for update in data.get("result") or []:
+                update_id = int(update.get("update_id") or 0)
+                if update_id >= self._offset:
+                    self._offset = update_id + 1
+                    advanced = True
+
+                message = update.get("message") or update.get("edited_message") or {}
+                chat = message.get("chat") or {}
+                chat_id = chat.get("id")
+                if not chat_id:
+                    continue
+
+                chat_id = str(chat_id)
+                name = chat.get("username") or chat.get("title") or chat.get("first_name") or ""
+                text = str(message.get("text") or "").strip().lower()
+
+                if text.startswith("/stop"):
+                    if self._chats.pop(chat_id, None) is not None:
+                        added = True
+                        log.info("telegram: отписка %s (%s)", chat_id, name or "?")
+                    await self._say(chat_id, "🔕 Отписался. Вернуть уведомления — команда /start")
+                    continue
+
+                if chat_id not in self._chats:
+                    self._chats[chat_id] = str(name)
+                    added = True
+                    log.info("telegram: новая подписка %s (%s)", chat_id, name or "?")
+                    await self._say(
+                        chat_id,
+                        "✅ Готово! Буду присылать сюда уведомления о войсе.\n"
+                        "Отключить — команда /stop",
+                    )
+                elif text.startswith("/start"):
+                    await self._say(chat_id, "✅ Уведомления уже включены")
+
+            if advanced or added:
+                self.save()
+
+    # ── отправка уведомления всем подписчикам ───────────────────────────────
+    async def send(self, text: str) -> bool:
+        if not self._chats:
+            log.warning("telegram: подписчиков нет — пусть кто-нибудь напишет боту /start")
+            return False
+
+        ok = False
+        dead: list[str] = []
+        for chat_id in list(self._chats):
+            data = await self._api(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+            )
+            if data.get("ok"):
+                ok = True
+                continue
+
+            description = str(data.get("description") or "")
+            log.error("telegram %s: %s", chat_id, description)
+            lowered = description.lower()
+            if (
+                data.get("error_code") == 403
+                or "blocked" in lowered
+                or "chat not found" in lowered
+                or "deactivated" in lowered
+            ):
+                dead.append(chat_id)
+
+        if dead:
+            for chat_id in dead:
+                self._chats.pop(chat_id, None)
+            self.save()
+            log.info("telegram: убрал недоступных — %s", len(dead))
+        return ok
+
+
 class Notifier:
     """Очередь отправки: один воркер, пауза между сообщениями, дедуп канала ЛС."""
 
@@ -222,6 +411,7 @@ class Notifier:
         self._session: Optional[aiohttp.ClientSession] = None
         self._dm_channels: dict[int, discord.abc.Messageable] = {}
         self._dm_lock = asyncio.Lock()
+        self.telegram: Optional[TelegramBridge] = None
 
     # ── жизненный цикл ──────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -267,7 +457,7 @@ class Notifier:
             targets.append(("ЛС", self._send_dm))
         if self.cfg.webhook_url:
             targets.append(("вебхук", self._send_webhook))
-        if self.cfg.telegram_bot_token and self.cfg.telegram_chat_ids:
+        if self.telegram is not None:
             targets.append(("telegram", self._send_telegram))
 
         if not targets:
@@ -350,18 +540,9 @@ class Notifier:
         return await self._post("webhook", self.cfg.webhook_url, notification.webhook_payload())
 
     async def _send_telegram(self, notification: Notification) -> bool:
-        url = f"https://api.telegram.org/bot{self.cfg.telegram_bot_token}/sendMessage"
-        text = notification.telegram_html()
-        ok = False
-        for chat_id in self.cfg.telegram_chat_ids:
-            payload = {
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            }
-            ok = await self._post("telegram", url, payload) or ok
-        return ok
+        if self.telegram is None:
+            return False
+        return await self.telegram.send(notification.telegram_html())
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -717,6 +898,15 @@ async def run(cfg: Config, token: str, mode: str) -> None:
     watcher = Watcher(cfg, notifier, client)
     state = {"ready": False}
 
+    telegram: Optional[TelegramBridge] = None
+    if cfg.telegram_bot_token:
+        telegram = TelegramBridge(
+            cfg.telegram_bot_token,
+            cfg.telegram_chat_ids,
+            BASE_DIR / "data" / "telegram.json",
+        )
+        notifier.telegram = telegram
+
     @client.event
     async def on_ready() -> None:
         guild = client.get_guild(cfg.guild_id)
@@ -769,11 +959,15 @@ async def run(cfg: Config, token: str, mode: str) -> None:
     async def on_disconnect() -> None:
         log.warning("отключился от gateway, пробую переподключиться…")
 
+    if telegram is not None:
+        await telegram.start(poll=cfg.telegram_auto_subscribe and mode == "run")
     await notifier.start()
     try:
         await client.start(token)
     finally:
         await notifier.stop()
+        if telegram is not None:
+            await telegram.stop()
 
 
 def print_settings(cfg: Config) -> None:
@@ -785,7 +979,11 @@ def print_settings(cfg: Config) -> None:
     print(f"  окно мержа:        {cfg.merge_window_seconds:g} с")
     print(f"  только публичные:  {cfg.only_public}")
     print(f"  ЛС:                {cfg.dm_user_ids or '—'}")
-    print(f"  telegram:          {'задан' if cfg.telegram_bot_token and cfg.telegram_chat_ids else '—'}")
+    if cfg.telegram_bot_token:
+        mode = "авто-подписка" if cfg.telegram_auto_subscribe else "только chat_ids"
+        print(f"  telegram:          включён ({mode})")
+    else:
+        print("  telegram:          —")
     print()
 
 
@@ -884,8 +1082,21 @@ async def check_telegram(cfg: Config) -> None:
         me = data.get("result") or {}
         print(f"  бот @{me.get('username')} — токен ок")
 
+        if cfg.telegram_auto_subscribe:
+            bridge = TelegramBridge(
+                cfg.telegram_bot_token,
+                cfg.telegram_chat_ids,
+                BASE_DIR / "data" / "telegram.json",
+            )
+            bridge.load()
+            print(f"  авто-подписка: включена, подписчиков в файле — {len(bridge.chat_ids)}")
+            print("  новый получатель: открыть бота и нажать /start")
+            if not bridge.chat_ids:
+                print("  ! пока никто не подписан — уведомления в TG не уйдут")
+            return
+
         if not cfg.telegram_chat_ids:
-            print("  ! telegram_chat_ids не задан")
+            print("  ! telegram_chat_ids не задан, а авто-подписка выключена")
             return
 
         for chat_id in cfg.telegram_chat_ids:
