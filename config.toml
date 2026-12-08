@@ -37,8 +37,8 @@ notify_stream_start = true # включил демку (Go Live)
 notify_stream_stop = false # выключил демку
 notify_camera = false      # включил камеру
 
-# Сводка при запуске: кто сейчас сидит в публичных войсах (с ролью / без).
-notify_current_on_start = true
+# Стартовые уведомления («Watcher запущен» и сводка по войсу) отключены:
+# пересборки и рестарты не спамят. Сводка осталась только в `--test`.
 
 # Антиспам: не чаще одного уведомления на человека за N секунд.
 cooldown_seconds = 20
@@ -91,6 +91,11 @@ webhook_url = ""
 telegram_bot_token = ""
 telegram_chat_ids = []
 telegram_auto_subscribe = true
+
+# Админка: chat_id владельца (можно несколько). Лучше задавать переменной
+# окружения TELEGRAM_ADMIN_IDS через запятую. Пусто = админка выключена.
+# Свой chat_id можно узнать, отправив боту /admin.
+telegram_admin_chat_ids = []
 
 # Минимальная пауза между сообщениями, чтобы не ловить 429.
 min_send_interval_seconds = 1.5

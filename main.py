@@ -74,7 +74,6 @@ class Config:
     notify_stream_start: bool = True
     notify_stream_stop: bool = False
     notify_camera: bool = False
-    notify_current_on_start: bool = True
     cooldown_seconds: float = 20.0
     move_cooldown_seconds: float = 8.0
     stream_cooldown_seconds: float = 10.0
@@ -93,6 +92,7 @@ class Config:
     webhook_url: str = ""
     telegram_bot_token: str = ""
     telegram_chat_ids: list[str] = field(default_factory=list)
+    telegram_admin_chat_ids: list[str] = field(default_factory=list)
     telegram_auto_subscribe: bool = True
     min_send_interval_seconds: float = 1.5
 
@@ -131,6 +131,13 @@ def load_config(path: Path) -> Config:
         raw_chats = os.environ.get("TELEGRAM_CHAT_IDS", "") or os.environ.get("TELEGRAM_CHAT_ID", "")
         chat_ids = [part for part in re.split(r"[,\s]+", raw_chats.strip()) if part]
 
+    admin_ids = [
+        str(x) for x in (n.get("telegram_admin_chat_ids", []) or []) if str(x).strip()
+    ]
+    if not admin_ids:
+        raw_admins = os.environ.get("TELEGRAM_ADMIN_IDS", "")
+        admin_ids = [part for part in re.split(r"[,\s]+", raw_admins.strip()) if part]
+
     shots_channels = str(s.get("channels", "voice_and_public") or "").strip().lower()
     if shots_channels not in ("voice_only", "public_only", "voice_and_public"):
         log.warning(
@@ -153,7 +160,6 @@ def load_config(path: Path) -> Config:
         notify_stream_start=bool(v.get("notify_stream_start", True)),
         notify_stream_stop=bool(v.get("notify_stream_stop", False)),
         notify_camera=bool(v.get("notify_camera", False)),
-        notify_current_on_start=bool(v.get("notify_current_on_start", True)),
         cooldown_seconds=float(v.get("cooldown_seconds", 20)),
         move_cooldown_seconds=float(v.get("move_cooldown_seconds", 8)),
         stream_cooldown_seconds=float(v.get("stream_cooldown_seconds", 10)),
@@ -169,6 +175,7 @@ def load_config(path: Path) -> Config:
         webhook_url=str(n.get("webhook_url", "") or "").strip(),
         telegram_bot_token=telegram_token,
         telegram_chat_ids=chat_ids,
+        telegram_admin_chat_ids=admin_ids,
         telegram_auto_subscribe=bool(n.get("telegram_auto_subscribe", True)),
         min_send_interval_seconds=float(n.get("min_send_interval_seconds", 1.5)),
         log_level=str(lg.get("level", "INFO")).upper(),
@@ -292,11 +299,22 @@ class TelegramBridge:
         self._offset = 0
         self._task: Optional[asyncio.Task] = None
         self._session: Optional[aiohttp.ClientSession] = None
+        self.admin: Optional["AdminPanel"] = None
 
     # ── подписки ────────────────────────────────────────────────────────────
     @property
     def chat_ids(self) -> list[str]:
         return list(self._chats)
+
+    @property
+    def subscribers(self) -> dict[str, str]:
+        return dict(self._chats)
+
+    def remove_subscriber(self, chat_id: str) -> bool:
+        if self._chats.pop(str(chat_id), None) is None:
+            return False
+        self.save()
+        return True
 
     def load(self) -> None:
         try:
@@ -375,10 +393,71 @@ class TelegramBridge:
             {"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
         )
 
-    # ── опрос новых подписчиков ─────────────────────────────────────────────
+    async def send_to(
+        self,
+        chat_id: str,
+        text: str,
+        keyboard: Optional[list[list[dict]]] = None,
+        parse_mode: str = "HTML",
+    ) -> bool:
+        params: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            params["parse_mode"] = parse_mode
+        if keyboard:
+            params["reply_markup"] = {"inline_keyboard": keyboard}
+        data = await self._api("sendMessage", params)
+        if not data.get("ok"):
+            log.error("telegram %s: sendMessage — %s", chat_id, data.get("description"))
+        return bool(data.get("ok"))
+
+    async def edit_message(
+        self,
+        chat_id: str,
+        message_id: int,
+        text: str,
+        keyboard: Optional[list[list[dict]]] = None,
+        parse_mode: str = "HTML",
+    ) -> bool:
+        params: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            params["parse_mode"] = parse_mode
+        if keyboard is not None:
+            params["reply_markup"] = {"inline_keyboard": keyboard}
+        data = await self._api("editMessageText", params)
+        description = str(data.get("description") or "")
+        if not data.get("ok") and "message is not modified" not in description.lower():
+            log.warning("telegram %s: editMessageText — %s", chat_id, description)
+            return False
+        return True
+
+    async def delete_message(self, chat_id: str, message_id: int) -> None:
+        await self._api(
+            "deleteMessage", {"chat_id": chat_id, "message_id": message_id}
+        )
+
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        params: dict[str, Any] = {"callback_query_id": callback_id}
+        if text:
+            params["text"] = text
+            params["show_alert"] = False
+        await self._api("answerCallbackQuery", params)
+
+    # ── опрос новых подписчиков и админ-команд ──────────────────────────────
     async def _poll(self) -> None:
         while True:
-            params: dict[str, Any] = {"timeout": 25, "allowed_updates": ["message"]}
+            params: dict[str, Any] = {
+                "timeout": 25,
+                "allowed_updates": ["message", "callback_query"],
+            }
             if self._offset:
                 params["offset"] = self._offset
             data = await self._api("getUpdates", params, timeout=40)
@@ -404,6 +483,11 @@ class TelegramBridge:
                     self._offset = update_id + 1
                     advanced = True
 
+                callback = update.get("callback_query")
+                if callback:
+                    await self._handle_callback(callback)
+                    continue
+
                 message = update.get("message") or update.get("edited_message") or {}
                 chat = message.get("chat") or {}
                 chat_id = chat.get("id")
@@ -412,9 +496,16 @@ class TelegramBridge:
 
                 chat_id = str(chat_id)
                 name = chat.get("username") or chat.get("title") or chat.get("first_name") or ""
-                text = str(message.get("text") or "").strip().lower()
+                text = str(message.get("text") or "").strip()
 
-                if text.startswith("/stop"):
+                # Админ-команды обрабатываются до авто-подписки: посторонний
+                # получает отказ и не попадает в рассылку.
+                if self.admin is not None and self.admin.is_admin_command(text):
+                    await self.admin.handle_message(chat_id, text, str(name))
+                    continue
+
+                lowered = text.lower()
+                if lowered.startswith("/stop"):
                     if self._chats.pop(chat_id, None) is not None:
                         added = True
                         log.info("telegram: отписка %s (%s)", chat_id, name or "?")
@@ -430,11 +521,27 @@ class TelegramBridge:
                         "✅ Готово! Буду присылать сюда уведомления о войсе.\n"
                         "Отключить — команда /stop",
                     )
-                elif text.startswith("/start"):
+                elif lowered.startswith("/start"):
                     await self._say(chat_id, "✅ Уведомления уже включены")
 
             if advanced or added:
                 self.save()
+
+    async def _handle_callback(self, callback: dict) -> None:
+        callback_id = str(callback.get("id") or "")
+        user_id = str((callback.get("from") or {}).get("id") or "")
+        message = callback.get("message") or {}
+        chat_id = str((message.get("chat") or {}).get("id") or "")
+        message_id = int(message.get("message_id") or 0)
+        data = str(callback.get("data") or "")
+
+        if self.admin is None or chat_id != user_id:
+            await self.answer_callback(callback_id, "Нет доступа")
+            return
+        if not self.admin.is_admin(user_id):
+            await self.answer_callback(callback_id, "Нет доступа")
+            return
+        await self.admin.handle_callback(chat_id, message_id, data, callback_id)
 
     # ── отправка уведомления всем подписчикам ───────────────────────────────
     async def send(self, text: str) -> bool:
@@ -628,6 +735,475 @@ class TelegramBridge:
             return None
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+#  Админка в Telegram
+# ═════════════════════════════════════════════════════════════════════════════
+
+ADMIN_COMMANDS = {"admin", "subs", "ignore", "test", "logs"}
+
+
+def parse_command(text: str) -> tuple[str, list[str]]:
+    """'/ignore@bot add 123' -> ('ignore', ['add', '123'])."""
+    parts = text.strip().split()
+    if not parts or not parts[0].startswith("/"):
+        return "", []
+    command = parts[0][1:].split("@", 1)[0].lower()
+    return command, parts[1:]
+
+
+def parse_id(value: str) -> Optional[int]:
+    digits = re.sub(r"\D", "", value or "")
+    return int(digits) if digits else None
+
+
+def format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days} д {hours} ч"
+    if hours:
+        return f"{hours} ч {minutes} мин"
+    if minutes:
+        return f"{minutes} мин"
+    return f"{secs} с"
+
+
+def read_log_tail(path: Path, lines: int = 30) -> list[str]:
+    lines = max(1, min(100, int(lines)))
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            data = b""
+            block = 64 * 1024
+            while size > 0 and data.count(b"\n") <= lines:
+                step = min(block, size)
+                size -= step
+                fh.seek(size)
+                data = fh.read(step) + data
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        log.warning("админка: не смог прочитать лог — %s", exc)
+        return []
+    text = data.decode("utf-8", "replace")
+    return text.splitlines()[-lines:]
+
+
+def chunk_text(text: str, limit: int = 3800) -> list[str]:
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+@dataclass
+class AdminOverrides:
+    """Правки игнора из админки (data/admin.json), переживают рестарт."""
+
+    path: Path
+    ignore_add: set[int] = field(default_factory=set)
+    ignore_remove: set[int] = field(default_factory=set)
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            log.warning("админка: не смог прочитать %s — %s", self.path.name, exc)
+            return
+        self.ignore_add = {
+            value for value in (parse_id(str(x)) for x in (data.get("ignore_add") or [])) if value
+        }
+        self.ignore_remove = {
+            value
+            for value in (parse_id(str(x)) for x in (data.get("ignore_remove") or []))
+            if value
+        }
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            payload = {
+                "ignore_add": sorted(self.ignore_add),
+                "ignore_remove": sorted(self.ignore_remove),
+            }
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.path)
+        except Exception as exc:
+            log.warning("админка: не смог сохранить %s — %s", self.path.name, exc)
+
+    def effective_ignore(self, base: set[int]) -> set[int]:
+        return (set(base) | self.ignore_add) - self.ignore_remove
+
+    def add_ignore(self, user_id: int, base: set[int]) -> None:
+        self.ignore_remove.discard(user_id)
+        if user_id not in base:
+            self.ignore_add.add(user_id)
+        self.save()
+
+    def remove_ignore(self, user_id: int, base: set[int]) -> None:
+        self.ignore_add.discard(user_id)
+        if user_id in base:
+            self.ignore_remove.add(user_id)
+        else:
+            self.ignore_remove.discard(user_id)
+        self.save()
+
+
+class AdminPanel:
+    """Админка владельца: команды и inline-кнопки в личном чате с ботом."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        bridge: TelegramBridge,
+        overrides: AdminOverrides,
+        log_path: Optional[Path] = None,
+        min_action_interval: float = 1.0,
+    ) -> None:
+        self.cfg = cfg
+        self.bridge = bridge
+        self.overrides = overrides
+        self.log_path = log_path or (BASE_DIR / "watcher.log")
+        self.min_action_interval = max(0.0, min_action_interval)
+        self._started_at = time.monotonic()
+        self._last_action: dict[str, float] = {}
+        self._account = "—"
+        self._server = "—"
+
+    # ── доступ и контекст ───────────────────────────────────────────────────
+    @property
+    def enabled(self) -> bool:
+        return bool(self.cfg.telegram_admin_chat_ids)
+
+    def is_admin(self, chat_id: Any) -> bool:
+        return str(chat_id) in {str(x) for x in self.cfg.telegram_admin_chat_ids}
+
+    @staticmethod
+    def is_admin_command(text: str) -> bool:
+        command, _ = parse_command(text)
+        return command in ADMIN_COMMANDS
+
+    def set_context(self, account: str = "", server: str = "") -> None:
+        if account:
+            self._account = account
+        if server:
+            self._server = server
+
+    def uptime(self) -> str:
+        return format_uptime(time.monotonic() - self._started_at)
+
+    def _throttled(self, key: str) -> bool:
+        if self.min_action_interval <= 0:
+            return False
+        now = time.monotonic()
+        last = self._last_action.get(key)
+        if last is not None and now - last < self.min_action_interval:
+            return True
+        self._last_action[key] = now
+        return False
+
+    # ── тексты экранов ──────────────────────────────────────────────────────
+    def _ignore_sets(self) -> tuple[set[int], set[int], set[int]]:
+        return (
+            set(self.cfg.ignore_user_ids),
+            set(self.overrides.ignore_add),
+            set(self.overrides.ignore_remove),
+        )
+
+    def _effective_ignore(self) -> set[int]:
+        base, added, removed = self._ignore_sets()
+        return (base | added) - removed
+
+    def menu_text(self) -> str:
+        base, added, removed = self._ignore_sets()
+        return (
+            "⚙️ <b>Админка voice-watcher</b>\n"
+            f"⏱ Аптайм: <b>{self.uptime()}</b>\n"
+            f"👥 Подписчиков: <b>{len(self.bridge.chat_ids)}</b>\n"
+            f"🚫 В игноре: <b>{len(self._effective_ignore())}</b> "
+            f"(конфиг {len(base)}, +{len(added)} / −{len(removed)})\n"
+            f"🖼 Картинки: <b>{'вкл' if self.cfg.shots_enabled else 'выкл'}</b>"
+        )
+
+    @staticmethod
+    def menu_keyboard() -> list[list[dict]]:
+        return [
+            [
+                {"text": "📊 Статус", "callback_data": "admin:status"},
+                {"text": "👥 Подписчики", "callback_data": "admin:subs"},
+            ],
+            [
+                {"text": "🚫 Игнор", "callback_data": "admin:ignore"},
+                {"text": "📜 Логи", "callback_data": "admin:logs"},
+            ],
+            [
+                {"text": "🧪 Тест", "callback_data": "admin:test"},
+                {"text": "✖️ Закрыть", "callback_data": "admin:close"},
+            ],
+        ]
+
+    @staticmethod
+    def _back_keyboard(refresh: Optional[str] = None) -> list[list[dict]]:
+        row: list[dict] = []
+        if refresh:
+            row.append({"text": "🔄 Обновить", "callback_data": refresh})
+        row.append({"text": "⬅️ Назад", "callback_data": "admin:back"})
+        return [row]
+
+    def status_text(self) -> str:
+        base, added, removed = self._ignore_sets()
+        return (
+            "📊 <b>Статус</b>\n"
+            f"⏱ Аптайм: <b>{self.uptime()}</b>\n"
+            f"👥 Подписчиков: <b>{len(self.bridge.chat_ids)}</b>\n"
+            f"🚫 Игнор: <b>{len(self._effective_ignore())}</b> "
+            f"(конфиг {len(base)}, добавлено {len(added)}, убрано {len(removed)})\n"
+            f"🖼 Картинки: <b>{'вкл' if self.cfg.shots_enabled else 'выкл'}</b>\n"
+            f"🎭 Аккаунт: <b>{html_lib.escape(self._account)}</b>\n"
+            f"🏠 Сервер: <b>{html_lib.escape(self._server)}</b>"
+        )
+
+    def subs_text(self) -> str:
+        subs = self.bridge.subscribers
+        lines = [f"👥 <b>Подписчики</b> — {len(subs)}"]
+        if not subs:
+            lines.append("Пока никто не подписан.")
+        else:
+            for chat_id, name in subs.items():
+                label = html_lib.escape(name) if name else "—"
+                lines.append(f"<code>{html_lib.escape(chat_id)}</code> — {label}")
+        lines.append("")
+        lines.append("Убрать: <code>/subs del &lt;chat_id&gt;</code>")
+        return "\n".join(lines)
+
+    def ignore_text(self) -> str:
+        base, added, removed = self._ignore_sets()
+        effective = (base | added) - removed
+        lines = [f"🚫 <b>Игнор</b> — {len(effective)}"]
+        if not effective:
+            lines.append("Список пуст.")
+        else:
+            for user_id in sorted(effective):
+                marks = []
+                if user_id in base:
+                    marks.append("конфиг")
+                if user_id in added:
+                    marks.append("добавлен")
+                suffix = f" ({', '.join(marks)})" if marks else ""
+                lines.append(f"<code>{user_id}</code>{suffix}")
+        if removed:
+            lines.append("")
+            lines.append("<b>Убрано из игнора:</b>")
+            for user_id in sorted(removed):
+                lines.append(f"<code>{user_id}</code>")
+        lines.append("")
+        lines.append("Добавить: <code>/ignore add &lt;id&gt;</code>")
+        lines.append("Убрать: <code>/ignore del &lt;id&gt;</code>")
+        lines.append("Сбросить: <code>/ignore reset</code>")
+        return "\n".join(lines)
+
+    def logs_text(self, lines: int = 30) -> str:
+        lines = max(1, min(100, lines))
+        tail = read_log_tail(self.log_path, lines)
+        if not tail:
+            body = "Лог пуст или недоступен."
+        else:
+            joined = "\n".join(tail)
+            if len(joined) > 3200:
+                joined = "…" + joined[-3200:]
+            body = f"<pre>{html_lib.escape(joined)}</pre>"
+        return f"📜 <b>Логи</b> — последние {lines} строк\n{body}"
+
+    # ── команды ─────────────────────────────────────────────────────────────
+    async def handle_message(self, chat_id: str, text: str, name: str = "") -> bool:
+        command, args = parse_command(text)
+        if command not in ADMIN_COMMANDS:
+            return False
+
+        if not self.is_admin(chat_id):
+            await self.bridge.send_to(
+                chat_id,
+                "⛔ Админка только для владельца бота.\n"
+                f"Твой chat_id: <code>{html_lib.escape(str(chat_id))}</code>\n"
+                "Добавь его в переменную <code>TELEGRAM_ADMIN_IDS</code>.",
+            )
+            return True
+
+        if self._throttled(f"msg:{chat_id}"):
+            await self.bridge.send_to(chat_id, "⏳ Слишком часто. Подожди секунду.")
+            return True
+
+        if command == "admin":
+            await self.bridge.send_to(chat_id, self.menu_text(), self.menu_keyboard())
+        elif command == "subs":
+            await self._command_subs(chat_id, args)
+        elif command == "ignore":
+            await self._command_ignore(chat_id, args)
+        elif command == "test":
+            await self._command_test(chat_id)
+        elif command == "logs":
+            await self._command_logs(chat_id, args)
+        return True
+
+    async def _command_subs(self, chat_id: str, args: list[str]) -> None:
+        if args and args[0].lower() in ("del", "delete", "remove", "удалить"):
+            target = parse_id(args[1]) if len(args) > 1 else None
+            if target is None:
+                await self.bridge.send_to(chat_id, "Напиши: <code>/subs del &lt;chat_id&gt;</code>")
+                return
+            if self.bridge.remove_subscriber(str(target)):
+                log.info("админка: убрал подписчика %s", target)
+                await self.bridge.send_to(
+                    chat_id, f"👥 Убрал подписчика <code>{target}</code>."
+                )
+            else:
+                await self.bridge.send_to(
+                    chat_id, f"Такого подписчика нет: <code>{target}</code>."
+                )
+            return
+        await self.bridge.send_to(chat_id, self.subs_text(), self._back_keyboard("admin:subs"))
+
+    async def _command_ignore(self, chat_id: str, args: list[str]) -> None:
+        base = set(self.cfg.ignore_user_ids)
+        if not args:
+            await self.bridge.send_to(
+                chat_id, self.ignore_text(), self._back_keyboard("admin:ignore")
+            )
+            return
+
+        action = args[0].lower()
+        if action == "reset":
+            if not self.overrides.ignore_add and not self.overrides.ignore_remove:
+                await self.bridge.send_to(chat_id, "Правок в игноре нет.")
+                return
+            self.overrides.ignore_add.clear()
+            self.overrides.ignore_remove.clear()
+            self.overrides.save()
+            log.info("админка: сбросил правки игнора")
+            await self.bridge.send_to(
+                chat_id, "♻️ Правки игнора сброшены. Остался список из конфига."
+            )
+            return
+
+        if action in ("add", "del", "delete", "remove"):
+            user_id = parse_id(args[1]) if len(args) > 1 else None
+            if user_id is None:
+                await self.bridge.send_to(
+                    chat_id, f"Напиши: <code>/ignore {action} &lt;id&gt;</code>"
+                )
+                return
+            effective = self._effective_ignore()
+            if action == "add":
+                if user_id in effective:
+                    await self.bridge.send_to(
+                        chat_id, f"Он уже в игноре: <code>{user_id}</code>."
+                    )
+                    return
+                self.overrides.add_ignore(user_id, base)
+                log.info("админка: добавил в игнор %s", user_id)
+                await self.bridge.send_to(
+                    chat_id, f"🚫 Добавил в игнор: <code>{user_id}</code>."
+                )
+            else:
+                if user_id not in effective:
+                    await self.bridge.send_to(
+                        chat_id, f"Его и так нет в игноре: <code>{user_id}</code>."
+                    )
+                    return
+                self.overrides.remove_ignore(user_id, base)
+                log.info("админка: убрал из игнора %s", user_id)
+                await self.bridge.send_to(
+                    chat_id, f"✅ Убрал из игнора: <code>{user_id}</code>."
+                )
+            return
+
+        await self.bridge.send_to(
+            chat_id, self.ignore_text(), self._back_keyboard("admin:ignore")
+        )
+
+    async def _command_test(self, chat_id: str) -> None:
+        await self.bridge.send_to(
+            chat_id,
+            "✅ <b>Тест</b>\nАдминка на связи, уведомления в этот чат работают.",
+        )
+
+    async def _command_logs(self, chat_id: str, args: list[str]) -> None:
+        count = 30
+        if args:
+            try:
+                count = int(args[0])
+            except ValueError:
+                await self.bridge.send_to(chat_id, "Напиши число: <code>/logs 100</code>")
+                return
+        count = max(1, min(100, count))
+        tail = read_log_tail(self.log_path, count)
+        if not tail:
+            await self.bridge.send_to(chat_id, "Лог пуст или недоступен.")
+            return
+        for index, chunk in enumerate(chunk_text("\n".join(tail))):
+            head = (
+                f"📜 <b>Логи</b> — последние {count} строк"
+                if index == 0
+                else "📜 …продолжение"
+            )
+            await self.bridge.send_to(
+                chat_id, f"{head}\n<pre>{html_lib.escape(chunk)}</pre>"
+            )
+
+    # ── inline-кнопки ───────────────────────────────────────────────────────
+    async def handle_callback(
+        self, chat_id: str, message_id: int, data: str, callback_id: str
+    ) -> None:
+        if self._throttled(f"cb:{chat_id}"):
+            await self.bridge.answer_callback(callback_id, "Слишком часто")
+            return
+
+        action = data.split(":", 1)[1] if data.startswith("admin:") else ""
+
+        if action == "close":
+            await self.bridge.delete_message(chat_id, message_id)
+            await self.bridge.answer_callback(callback_id)
+            return
+        if action == "test":
+            await self._command_test(chat_id)
+            await self.bridge.answer_callback(callback_id, "✅ отправлено")
+            return
+
+        if action == "status":
+            text, keyboard = self.status_text(), self._back_keyboard("admin:status")
+        elif action == "subs":
+            text, keyboard = self.subs_text(), self._back_keyboard("admin:subs")
+        elif action == "ignore":
+            text, keyboard = self.ignore_text(), self._back_keyboard("admin:ignore")
+        elif action == "logs":
+            text, keyboard = self.logs_text(30), self._back_keyboard("admin:logs")
+        else:  # "back" и устаревшие кнопки
+            text, keyboard = self.menu_text(), self.menu_keyboard()
+
+        await self.bridge.edit_message(chat_id, message_id, text, keyboard)
+        await self.bridge.answer_callback(callback_id)
+
+
 class Notifier:
     """Очередь отправки: один воркер, пауза между сообщениями, дедуп канала ЛС."""
 
@@ -814,10 +1390,17 @@ class PendingJoin:
 
 
 class Watcher:
-    def __init__(self, cfg: Config, notifier: Notifier, client: discord.Client) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        notifier: Notifier,
+        client: discord.Client,
+        overrides: Optional[AdminOverrides] = None,
+    ) -> None:
         self.cfg = cfg
         self.notifier = notifier
         self.client = client
+        self.overrides = overrides
         self._states: dict[int, VoiceSnapshot] = {}
         self._pending: dict[int, PendingJoin] = {}
         self._last_sent: dict[tuple[int, str], float] = {}
@@ -830,7 +1413,12 @@ class Watcher:
         cfg = self.cfg
         if cfg.ignore_bots and member.bot:
             return False
-        if member.id in cfg.ignore_user_ids:
+        ignored = set(cfg.ignore_user_ids)
+        removed: set[int] = set()
+        if self.overrides is not None:
+            ignored |= self.overrides.ignore_add
+            removed = self.overrides.ignore_remove
+        if member.id in ignored and member.id not in removed:
             return False
         if member.id in cfg.watch_user_ids:
             return True
@@ -1262,10 +1850,12 @@ def chunk_lines(lines: list[str], limit: int = 3500) -> list[str]:
 async def run(cfg: Config, token: str, mode: str) -> None:
     client = discord.Client(chunk_guilds_at_startup=False)
     notifier = Notifier(cfg, client)
-    watcher = Watcher(cfg, notifier, client)
-    state = {"ready": False}
+    overrides = AdminOverrides(BASE_DIR / "data" / "admin.json")
+    overrides.load()
+    watcher = Watcher(cfg, notifier, client, overrides=overrides)
 
     telegram: Optional[TelegramBridge] = None
+    admin: Optional[AdminPanel] = None
     if cfg.telegram_bot_token:
         telegram = TelegramBridge(
             cfg.telegram_bot_token,
@@ -1273,6 +1863,16 @@ async def run(cfg: Config, token: str, mode: str) -> None:
             BASE_DIR / "data" / "telegram.json",
         )
         notifier.telegram = telegram
+        if mode == "run":
+            admin = AdminPanel(cfg, telegram, overrides, BASE_DIR / "watcher.log")
+            telegram.admin = admin
+            if admin.enabled:
+                log.info("телеграм: админка включена для %d чат(ов)", len(cfg.telegram_admin_chat_ids))
+            else:
+                log.warning(
+                    "телеграм: админка выключена — задай TELEGRAM_ADMIN_IDS "
+                    "(узнать chat_id: напиши боту /admin)"
+                )
 
     @client.event
     async def on_ready() -> None:
@@ -1288,6 +1888,12 @@ async def run(cfg: Config, token: str, mode: str) -> None:
             log.info("сервер: %s (%s)", guild.name, guild.id)
             watcher.seed(guild)
 
+        if admin is not None:
+            admin.set_context(
+                account=str(client.user or "—"),
+                server=guild.name if guild is not None else "—",
+            )
+
         if mode == "check":
             await do_check(client, cfg, watcher, guild)
             await notifier.drain()
@@ -1302,10 +1908,7 @@ async def run(cfg: Config, token: str, mode: str) -> None:
             await client.close()
             return
 
-        if guild is not None and not state["ready"] and cfg.notify_current_on_start:
-            await watcher.send_startup_summary(guild)
-
-        state["ready"] = True
+        # Стартовые уведомления отключены: пересборки и рестарты не спамят.
         log.info("слежу за сервером, жду событий…")
 
     @client.event
