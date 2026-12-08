@@ -49,6 +49,9 @@ C_DEMO = 0xE74C3C      # красный
 C_CAMERA = 0x3498DB    # синий
 C_INFO = 0x5865F2      # discord-блюрпл
 
+# Расширения, которые считаем картинками (если Discord не отдал content-type).
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  Конфиг
@@ -75,6 +78,16 @@ class Config:
     cooldown_seconds: float = 20.0
     move_cooldown_seconds: float = 8.0
     stream_cooldown_seconds: float = 10.0
+
+    # скриншоты / картинки в Telegram
+    shots_enabled: bool = True
+    shots_channels: str = "voice_and_public"
+    shots_require_voice: bool = True
+    shots_watched_only: bool = True
+    shots_max_images: int = 10
+    shots_max_mb: float = 20.0
+    shots_cooldown_seconds: float = 5.0
+    shots_ignore_channel_ids: set[int] = field(default_factory=set)
 
     dm_user_ids: list[int] = field(default_factory=list)
     webhook_url: str = ""
@@ -105,6 +118,7 @@ def load_config(path: Path) -> Config:
 
     d = raw.get("discord", {})
     v = raw.get("voice", {})
+    s = raw.get("screenshots", {})
     n = raw.get("notify", {})
     lg = raw.get("logging", {})
 
@@ -116,6 +130,13 @@ def load_config(path: Path) -> Config:
     if not chat_ids:
         raw_chats = os.environ.get("TELEGRAM_CHAT_IDS", "") or os.environ.get("TELEGRAM_CHAT_ID", "")
         chat_ids = [part for part in re.split(r"[,\s]+", raw_chats.strip()) if part]
+
+    shots_channels = str(s.get("channels", "voice_and_public") or "").strip().lower()
+    if shots_channels not in ("voice_only", "public_only", "voice_and_public"):
+        log.warning(
+            "screenshots.channels=%r не понимаю — беру voice_and_public", shots_channels
+        )
+        shots_channels = "voice_and_public"
 
     return Config(
         guild_id=int(d.get("guild_id", 0) or 0),
@@ -136,6 +157,14 @@ def load_config(path: Path) -> Config:
         cooldown_seconds=float(v.get("cooldown_seconds", 20)),
         move_cooldown_seconds=float(v.get("move_cooldown_seconds", 8)),
         stream_cooldown_seconds=float(v.get("stream_cooldown_seconds", 10)),
+        shots_enabled=bool(s.get("enabled", True)),
+        shots_channels=shots_channels,
+        shots_require_voice=bool(s.get("require_voice", True)),
+        shots_watched_only=bool(s.get("watched_only", True)),
+        shots_max_images=max(1, int(s.get("max_images", 10) or 10)),
+        shots_max_mb=max(1.0, float(s.get("max_mb", 20) or 20)),
+        shots_cooldown_seconds=max(0.0, float(s.get("cooldown_seconds", 5) or 0)),
+        shots_ignore_channel_ids=_ids(s, "ignore_channel_ids"),
         dm_user_ids=[int(x) for x in (n.get("dm_user_ids", []) or []) if int(x)],
         webhook_url=str(n.get("webhook_url", "") or "").strip(),
         telegram_bot_token=telegram_token,
@@ -170,6 +199,10 @@ def validate(cfg: Config, token: str) -> list[str]:
         problems.append("DISCORD_TOKEN пуст — открой .env и вставь токен alt-аккаунта")
     if cfg.merge_window_seconds < 0:
         problems.append("voice.merge_window_seconds не может быть отрицательным")
+    if cfg.shots_enabled and not cfg.telegram_bot_token:
+        problems.append(
+            "screenshots.enabled=true, но TELEGRAM_BOT_TOKEN пуст — картинки будут теряться"
+        )
     return problems
 
 
@@ -212,6 +245,37 @@ class Notification:
             "embeds": [{"title": self.title, "description": self.body, "color": self.color}],
             "allowed_mentions": {"parse": []},
         }
+
+
+@dataclass
+class MediaItem:
+    """Одна картинка из сообщения Discord."""
+
+    url: str
+    filename: str = "image"
+    size: int = 0
+    content_type: str = ""
+    proxy_url: str = ""
+
+    @property
+    def ext(self) -> str:
+        name = self.filename.lower()
+        return name[name.rfind(".") :] if "." in name else ""
+
+    @property
+    def is_photo(self) -> bool:
+        """Форматы, которые Telegram принимает как обычное фото."""
+        return self.ext in (".png", ".jpg", ".jpeg")
+
+
+@dataclass
+class MediaNotification:
+    """Подпись + картинки, которые надо переслать в Telegram."""
+
+    caption_html: str
+    plain: str
+    items: list[MediaItem]
+    max_mb: float = 20.0
 
 
 class TelegramBridge:
@@ -289,6 +353,17 @@ class TelegramBridge:
         try:
             async with session.post(
                 url, json=params, timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as response:
+                return await response.json(content_type=None)
+        except Exception as exc:
+            return {"ok": False, "description": f"сеть: {exc}"}
+
+    async def _api_form(self, method: str, form: aiohttp.FormData, timeout: float = 120) -> dict:
+        session = await self._http()
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        try:
+            async with session.post(
+                url, data=form, timeout=aiohttp.ClientTimeout(total=timeout)
             ) as response:
                 return await response.json(content_type=None)
         except Exception as exc:
@@ -401,6 +476,157 @@ class TelegramBridge:
             log.info("telegram: убрал недоступных — %s", len(dead))
         return ok
 
+    # ── пересылка картинок ──────────────────────────────────────────────────
+    def _drop_dead_if_blocked(self, chat_id: str, data: dict) -> None:
+        description = str(data.get("description") or "").lower()
+        if (
+            data.get("error_code") == 403
+            or "blocked" in description
+            or "chat not found" in description
+            or "deactivated" in description
+        ):
+            if self._chats.pop(chat_id, None) is not None:
+                self.save()
+                log.info("telegram: убрал недоступного — %s", chat_id)
+
+    async def send_photos(self, media: MediaNotification) -> bool:
+        if not self._chats:
+            log.warning("telegram: подписчиков нет — картинку пропускаю")
+            return False
+        if not media.items:
+            return False
+
+        ok = False
+        for chat_id in list(self._chats):
+            try:
+                sent = await self._send_media_to(chat_id, media)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("telegram %s: картинка не ушла — %s", chat_id, exc)
+                sent = False
+            ok = ok or sent
+        return ok
+
+    async def _send_media_to(self, chat_id: str, media: MediaNotification) -> bool:
+        items = media.items[:10]
+
+        # Альбом: все картинки — обычные фото и помещаются в лимит sendPhoto.
+        album_limit = 5 * 1024 * 1024
+        if len(items) > 1 and all(
+            item.is_photo and (not item.size or item.size <= album_limit) for item in items
+        ):
+            payload = []
+            for index, item in enumerate(items):
+                row: dict[str, Any] = {"type": "photo", "media": item.url}
+                if index == 0 and media.caption_html:
+                    row["caption"] = media.caption_html[:1024]
+                    row["parse_mode"] = "HTML"
+                payload.append(row)
+            data = await self._api(
+                "sendMediaGroup", {"chat_id": chat_id, "media": payload}, timeout=90
+            )
+            if data.get("ok"):
+                return True
+            self._drop_dead_if_blocked(chat_id, data)
+            log.warning(
+                "telegram %s: альбом не прошёл (%s) — шлю по одной",
+                chat_id,
+                data.get("description"),
+            )
+
+        sent_any = False
+        links: list[str] = []
+        for index, item in enumerate(items):
+            caption = media.caption_html if index == 0 else ""
+            if await self._send_media_item(chat_id, item, caption, media.max_mb):
+                sent_any = True
+            else:
+                links.append(item.url)
+
+        if links:
+            prefix = "" if sent_any else f"{media.plain}\n"
+            await self._say(chat_id, f"{prefix}Ссылка: {' '.join(links)}")
+        return sent_any or bool(links)
+
+    async def _send_media_item(
+        self, chat_id: str, item: MediaItem, caption: str, max_mb: float
+    ) -> bool:
+        caption = caption[:1024]
+        method = "sendPhoto" if item.is_photo else "sendDocument"
+        field = "photo" if item.is_photo else "document"
+        params: dict[str, Any] = {"chat_id": chat_id, field: item.url}
+        if caption:
+            params["caption"] = caption
+            params["parse_mode"] = "HTML"
+
+        data = await self._api(method, params, timeout=60)
+        if data.get("ok"):
+            return True
+        self._drop_dead_if_blocked(chat_id, data)
+        log.warning(
+            "telegram %s: %s по URL не прошёл (%s) — качаю и заливаю",
+            chat_id,
+            method,
+            data.get("description"),
+        )
+
+        max_bytes = int(max(1.0, max_mb) * 1024 * 1024)
+        if item.size and item.size > max_bytes:
+            log.warning(
+                "telegram: %s весит %.1f МБ (лимит %s МБ) — пришлю ссылкой",
+                item.filename,
+                item.size / 1024 / 1024,
+                max_mb,
+            )
+            return False
+
+        content = await self._download(item.url, max_bytes)
+        if content is None and item.proxy_url:
+            content = await self._download(item.proxy_url, max_bytes)
+        if content is None:
+            return False
+
+        form = aiohttp.FormData()
+        form.add_field("chat_id", chat_id)
+        if caption:
+            form.add_field("caption", caption)
+            form.add_field("parse_mode", "HTML")
+        form.add_field(
+            field,
+            content,
+            filename=item.filename or "image",
+            content_type=item.content_type or "application/octet-stream",
+        )
+        data = await self._api_form(method, form, timeout=120)
+        if data.get("ok"):
+            return True
+        self._drop_dead_if_blocked(chat_id, data)
+        log.error("telegram %s: %s не удался — %s", chat_id, method, data.get("description"))
+        return False
+
+    async def _download(self, url: str, limit: int) -> Optional[bytes]:
+        if not url:
+            return None
+        try:
+            session = await self._http()
+            async with session.get(
+                url, timeout=aiohttp.ClientTimeout(total=90)
+            ) as response:
+                if response.status >= 400:
+                    log.warning(
+                        "telegram: не смог скачать картинку — HTTP %s", response.status
+                    )
+                    return None
+                data = await response.content.read(limit + 1)
+                if len(data) > limit:
+                    log.warning("telegram: картинка больше лимита — пропускаю")
+                    return None
+                return data
+        except Exception as exc:
+            log.warning("telegram: не смог скачать картинку — %s", exc)
+            return None
+
 
 class Notifier:
     """Очередь отправки: один воркер, пауза между сообщениями, дедуп канала ЛС."""
@@ -408,7 +634,7 @@ class Notifier:
     def __init__(self, cfg: Config, client: discord.Client) -> None:
         self.cfg = cfg
         self.client = client
-        self._queue: asyncio.Queue[Notification] = asyncio.Queue()
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._worker: Optional[asyncio.Task] = None
         self._session: Optional[aiohttp.ClientSession] = None
         self._dm_channels: dict[int, discord.abc.Messageable] = {}
@@ -440,11 +666,17 @@ class Notifier:
     def send(self, notification: Notification) -> None:
         self._queue.put_nowait(notification)
 
+    def send_media(self, media: MediaNotification) -> None:
+        self._queue.put_nowait(media)
+
     async def _run(self) -> None:
         while True:
-            notification = await self._queue.get()
+            item = await self._queue.get()
             try:
-                await self._deliver(notification)
+                if isinstance(item, MediaNotification):
+                    await self._deliver_media(item)
+                else:
+                    await self._deliver(item)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -452,6 +684,15 @@ class Notifier:
             finally:
                 self._queue.task_done()
             await asyncio.sleep(max(0.0, self.cfg.min_send_interval_seconds))
+
+    async def _deliver_media(self, media: MediaNotification) -> None:
+        if self.telegram is None or not self.telegram.chat_ids:
+            log.warning("картинка: нет подписчиков Telegram — пропускаю")
+            return
+        if await self.telegram.send_photos(media):
+            log.info("отправлено (telegram, фото): %s", media.plain.splitlines()[0])
+        else:
+            log.error("не доставлено (telegram, фото): %s", media.plain.splitlines()[0])
 
     async def _deliver(self, notification: Notification) -> None:
         targets: list[tuple[str, Any]] = []
@@ -580,6 +821,8 @@ class Watcher:
         self._states: dict[int, VoiceSnapshot] = {}
         self._pending: dict[int, PendingJoin] = {}
         self._last_sent: dict[tuple[int, str], float] = {}
+        self._seen_messages: dict[int, float] = {}
+        self._last_shot: dict[int, float] = {}
         self._guild: Optional[discord.Guild] = None
 
     # ── фильтры ─────────────────────────────────────────────────────────────
@@ -609,6 +852,103 @@ class Watcher:
             return True
         perms = channel.permissions_for(guild.default_role)
         return bool(perms.view_channel and perms.connect)
+
+    # ── картинки из чатов ───────────────────────────────────────────────────
+    def shots_channel_allowed(self, channel: Optional[discord.abc.GuildChannel]) -> bool:
+        cfg = self.cfg
+        if channel is None or channel.id in cfg.shots_ignore_channel_ids:
+            return False
+
+        kind = getattr(channel, "type", None)
+        is_voice = kind in (discord.ChannelType.voice, discord.ChannelType.stage_voice)
+        is_text = kind in (discord.ChannelType.text, discord.ChannelType.news)
+
+        if not is_voice and not is_text:
+            return False
+        if cfg.shots_channels == "voice_only" and not is_voice:
+            return False
+        if cfg.shots_channels == "public_only" and not is_text:
+            return False
+        if is_text:
+            guild = channel.guild
+            perms = channel.permissions_for(guild.default_role)
+            if not perms.view_channel:
+                return False
+        return True
+
+    @staticmethod
+    def _is_image(attachment) -> bool:
+        content_type = str(getattr(attachment, "content_type", "") or "").lower()
+        if content_type.startswith("image/"):
+            return True
+        name = str(getattr(attachment, "filename", "") or "").lower()
+        return name.endswith(IMAGE_EXTENSIONS)
+
+    @staticmethod
+    def _media_item(attachment) -> MediaItem:
+        return MediaItem(
+            url=str(getattr(attachment, "url", "") or ""),
+            filename=str(getattr(attachment, "filename", "") or "image"),
+            size=int(getattr(attachment, "size", 0) or 0),
+            content_type=str(getattr(attachment, "content_type", "") or ""),
+            proxy_url=str(getattr(attachment, "proxy_url", "") or ""),
+        )
+
+    async def on_message(self, message: discord.Message) -> None:
+        cfg = self.cfg
+        if not cfg.shots_enabled:
+            return
+        guild = message.guild
+        if guild is None or guild.id != cfg.guild_id:
+            return
+        if not message.attachments:
+            return
+
+        now = time.monotonic()
+        if message.id in self._seen_messages:
+            return
+        self._seen_messages[message.id] = now
+        if len(self._seen_messages) > 2000:
+            cutoff = now - 3600
+            self._seen_messages = {
+                key: seen for key, seen in self._seen_messages.items() if seen >= cutoff
+            }
+
+        channel = message.channel
+        if not self.shots_channel_allowed(channel):
+            return
+
+        member = guild.get_member(message.author.id) or message.author
+        if getattr(member, "bot", False):
+            return
+        if cfg.shots_watched_only and not self.is_watched(member):
+            return
+        if cfg.shots_require_voice:
+            voice = getattr(member, "voice", None)
+            if voice is None or voice.channel is None:
+                return
+
+        items = [
+            self._media_item(attachment)
+            for attachment in message.attachments
+            if self._is_image(attachment)
+        ]
+        items = [item for item in items if item.url]
+        if not items:
+            return
+        items = items[: cfg.shots_max_images]
+
+        last = self._last_shot.get(channel.id)
+        if last is not None and now - last < cfg.shots_cooldown_seconds:
+            log.debug("кулдаун картинок: #%s", channel.name)
+            return
+        self._last_shot[channel.id] = now
+
+        caption_html, plain = build_media_caption(member.display_name, channel.name, message)
+        log.info("%s", plain.replace("\n", " | "))
+        self.notifier.send_media(
+            MediaNotification(caption_html, plain, items, cfg.shots_max_mb)
+        )
 
     # ── состояние ───────────────────────────────────────────────────────────
     def seed(self, guild: discord.Guild) -> None:
@@ -875,6 +1215,31 @@ def build_notification(
     return None
 
 
+def build_media_caption(name: str, channel: str, message: Any) -> tuple[str, str]:
+    """Подпись для Telegram (HTML) и для лога (обычный текст)."""
+    text = str(getattr(message, "content", "") or "").strip()
+    if len(text) > 700:
+        text = text[:700] + "…"
+    jump_url = str(getattr(message, "jump_url", "") or "")
+
+    plain_lines = ["📸 Картинка в чате", f"{name} — #{channel}"]
+    if text:
+        plain_lines.append(text)
+    if jump_url:
+        plain_lines.append(jump_url)
+    plain = "\n".join(plain_lines)
+
+    tg = (
+        f"<b>📸 Картинка в чате</b>\n"
+        f"<b>{html_lib.escape(name)}</b> — <b>#{html_lib.escape(channel)}</b>"
+    )
+    if text:
+        tg += f"\n{html_lib.escape(text)}"
+    if jump_url:
+        tg += f"\n{html_lib.escape(jump_url)}"
+    return tg[:1024], plain
+
+
 def chunk_lines(lines: list[str], limit: int = 3500) -> list[str]:
     chunks: list[str] = []
     current = ""
@@ -951,6 +1316,13 @@ async def run(cfg: Config, token: str, mode: str) -> None:
             log.exception("ошибка обработки voice state")
 
     @client.event
+    async def on_message(message) -> None:
+        try:
+            await watcher.on_message(message)
+        except Exception:
+            log.exception("ошибка обработки сообщения")
+
+    @client.event
     async def on_resumed() -> None:
         guild = client.get_guild(cfg.guild_id)
         if guild is not None:
@@ -980,6 +1352,8 @@ def print_settings(cfg: Config) -> None:
     print(f"  пользователи:      {sorted(cfg.watch_user_ids) or '—'}")
     print(f"  окно мержа:        {cfg.merge_window_seconds:g} с")
     print(f"  только публичные:  {cfg.only_public}")
+    shots = "вкл" if cfg.shots_enabled else "выкл"
+    print(f"  картинки:          {shots} ({cfg.shots_channels}, макс. {cfg.shots_max_images})")
     print(f"  ЛС:                {cfg.dm_user_ids or '—'}")
     if cfg.telegram_bot_token:
         mode = "авто-подписка" if cfg.telegram_auto_subscribe else "только chat_ids"
