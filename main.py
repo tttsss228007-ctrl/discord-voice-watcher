@@ -829,7 +829,7 @@ class Watcher:
             lines.extend(watched_rows)
         if other_rows:
             lines.append("")
-            lines.append("**👥 Без роли:**")
+            lines.append("**👥 Без роли / в игноре:**")
             lines.extend(other_rows)
 
         chunks = chunk_lines(lines)
