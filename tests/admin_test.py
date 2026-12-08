@@ -232,7 +232,34 @@ async def main():
         except asyncio.CancelledError:
             pass
 
-        # 10. Watcher учитывает overrides
+        # 10. админка работает и при выключенной авто-подписке
+        bridge2 = TelegramBridge(
+            "token", [], Path(tmp) / "telegram2.json", auto_subscribe=False
+        )
+        panel2 = AdminPanel(
+            cfg, bridge2, overrides,
+            log_path=Path(tmp) / "watcher.log",
+            min_action_interval=0.0,
+        )
+        bridge2.admin = panel2
+        api2 = FakeApi()
+        bridge2._api = api2
+        task2 = asyncio.create_task(bridge2._poll())
+        api2.push([message(20, 777, "привет")])
+        await settle()
+        assert bridge2.chat_ids == [], bridge2.chat_ids
+        assert not api2.sent, api2.sent
+        api2.push([message(21, 999, "/admin")])
+        await settle()
+        assert api2.sent and "Админка voice-watcher" in api2.sent[-1][1], api2.sent
+        task2.cancel()
+        try:
+            await task2
+        except asyncio.CancelledError:
+            pass
+        print("no-autosub-admin  ok")
+
+        # 11. Watcher учитывает overrides
         watcher = Watcher(cfg, object(), object(), overrides=overrides)
         role = SimpleNamespace(id=5)
         member_ignored = SimpleNamespace(id=111, bot=False, roles=[role])

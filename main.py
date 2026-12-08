@@ -292,9 +292,16 @@ class TelegramBridge:
     Новый человек просто пишет боту /start — и попадает в рассылку.
     """
 
-    def __init__(self, token: str, extra_chat_ids: list[str], state_path: Path) -> None:
+    def __init__(
+        self,
+        token: str,
+        extra_chat_ids: list[str],
+        state_path: Path,
+        auto_subscribe: bool = True,
+    ) -> None:
         self.token = token
         self.state_path = state_path
+        self.auto_subscribe = auto_subscribe
         self._chats: dict[str, str] = {str(x): "" for x in extra_chat_ids}
         self._offset = 0
         self._task: Optional[asyncio.Task] = None
@@ -505,6 +512,9 @@ class TelegramBridge:
                     continue
 
                 lowered = text.lower()
+                if not self.auto_subscribe:
+                    continue
+
                 if lowered.startswith("/stop"):
                     if self._chats.pop(chat_id, None) is not None:
                         added = True
@@ -1861,6 +1871,7 @@ async def run(cfg: Config, token: str, mode: str) -> None:
             cfg.telegram_bot_token,
             cfg.telegram_chat_ids,
             BASE_DIR / "data" / "telegram.json",
+            auto_subscribe=cfg.telegram_auto_subscribe,
         )
         notifier.telegram = telegram
         if mode == "run":
@@ -1937,7 +1948,8 @@ async def run(cfg: Config, token: str, mode: str) -> None:
         log.warning("отключился от gateway, пробую переподключиться…")
 
     if telegram is not None:
-        await telegram.start(poll=cfg.telegram_auto_subscribe and mode == "run")
+        need_poll = cfg.telegram_auto_subscribe or bool(cfg.telegram_admin_chat_ids)
+        await telegram.start(poll=need_poll and mode == "run")
     await notifier.start()
     try:
         await client.start(token)
@@ -2066,6 +2078,7 @@ async def check_telegram(cfg: Config) -> None:
                 cfg.telegram_bot_token,
                 cfg.telegram_chat_ids,
                 BASE_DIR / "data" / "telegram.json",
+                auto_subscribe=cfg.telegram_auto_subscribe,
             )
             bridge.load()
             print(f"  авто-подписка: включена, подписчиков в файле — {len(bridge.chat_ids)}")
