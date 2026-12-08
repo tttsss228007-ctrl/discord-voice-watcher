@@ -1,0 +1,6 @@
+.venv/
+.env
+watcher.log
+watcher.log.*
+__pycache__/
+*.pyc

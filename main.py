@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Discord voice watcher (selfbot).
+
+Следит за участниками с заданной ролью на одном сервере и пишет в ЛС,
+когда они заходят в публичный войс или включают демку (Go Live).
+
+Запуск:
+    python main.py            # рабочий режим
+    python main.py --check    # проверить токен / роль / каналы / ЛС
+    python main.py --test     # прислать тестовые уведомления
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import html as html_lib
+import logging
+import logging.handlers
+import os
+import re
+import sys
+import time
+
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover
+    import tomli as tomllib  # type: ignore
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import aiohttp
+import discord
+
+BASE_DIR = Path(__file__).resolve().parent
+log = logging.getLogger("watcher")
+
+# ── цвета embed'ов ───────────────────────────────────────────────────────────
+C_JOIN = 0x2ECC71      # зелёный
+C_MOVE = 0x95A5A6      # серый
+C_LEAVE = 0x7F8C8D     # тёмно-серый
+C_COMBINED = 0xE67E22  # оранжевый
+C_DEMO = 0xE74C3C      # красный
+C_CAMERA = 0x3498DB    # синий
+C_INFO = 0x5865F2      # discord-блюрпл
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Конфиг
+# ═════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Config:
+    guild_id: int = 0
+    watch_role_ids: set[int] = field(default_factory=set)
+    watch_user_ids: set[int] = field(default_factory=set)
+    ignore_user_ids: set[int] = field(default_factory=set)
+    ignore_bots: bool = True
+
+    only_public: bool = True
+    ignore_channel_ids: set[int] = field(default_factory=set)
+    merge_window_seconds: float = 4.0
+    notify_join: bool = True
+    notify_move: bool = True
+    notify_leave: bool = False
+    notify_stream_start: bool = True
+    notify_stream_stop: bool = False
+    notify_camera: bool = False
+    notify_current_on_start: bool = True
+    cooldown_seconds: float = 20.0
+    move_cooldown_seconds: float = 8.0
+    stream_cooldown_seconds: float = 10.0
+
+    dm_user_ids: list[int] = field(default_factory=list)
+    webhook_url: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_ids: list[str] = field(default_factory=list)
+    min_send_interval_seconds: float = 1.5
+
+    log_level: str = "INFO"
+
+
+def _ids(section: dict, key: str) -> set[int]:
+    out: set[int] = set()
+    for raw in section.get(key, []) or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            log.warning("не число в %s: %r — пропускаю", key, raw)
+            continue
+        if value:
+            out.add(value)
+    return out
+
+
+def load_config(path: Path) -> Config:
+    with path.open("rb") as fh:
+        raw = tomllib.load(fh)
+
+    d = raw.get("discord", {})
+    v = raw.get("voice", {})
+    n = raw.get("notify", {})
+    lg = raw.get("logging", {})
+
+    # Секреты можно держать в env (панель хостинга), а не в config.toml.
+    telegram_token = str(n.get("telegram_bot_token", "") or "").strip()
+    telegram_token = telegram_token or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+
+    chat_ids = [str(x) for x in (n.get("telegram_chat_ids", []) or []) if str(x).strip()]
+    if not chat_ids:
+        raw_chats = os.environ.get("TELEGRAM_CHAT_IDS", "") or os.environ.get("TELEGRAM_CHAT_ID", "")
+        chat_ids = [part for part in re.split(r"[,\s]+", raw_chats.strip()) if part]
+
+    return Config(
+        guild_id=int(d.get("guild_id", 0) or 0),
+        watch_role_ids=_ids(d, "watch_role_ids"),
+        watch_user_ids=_ids(d, "watch_user_ids"),
+        ignore_user_ids=_ids(d, "ignore_user_ids"),
+        ignore_bots=bool(d.get("ignore_bots", True)),
+        only_public=bool(v.get("only_public", True)),
+        ignore_channel_ids=_ids(v, "ignore_channels"),
+        merge_window_seconds=float(v.get("merge_window_seconds", 4)),
+        notify_join=bool(v.get("notify_join", True)),
+        notify_move=bool(v.get("notify_move", True)),
+        notify_leave=bool(v.get("notify_leave", False)),
+        notify_stream_start=bool(v.get("notify_stream_start", True)),
+        notify_stream_stop=bool(v.get("notify_stream_stop", False)),
+        notify_camera=bool(v.get("notify_camera", False)),
+        notify_current_on_start=bool(v.get("notify_current_on_start", True)),
+        cooldown_seconds=float(v.get("cooldown_seconds", 20)),
+        move_cooldown_seconds=float(v.get("move_cooldown_seconds", 8)),
+        stream_cooldown_seconds=float(v.get("stream_cooldown_seconds", 10)),
+        dm_user_ids=[int(x) for x in (n.get("dm_user_ids", []) or []) if int(x)],
+        webhook_url=str(n.get("webhook_url", "") or "").strip(),
+        telegram_bot_token=telegram_token,
+        telegram_chat_ids=chat_ids,
+        min_send_interval_seconds=float(n.get("min_send_interval_seconds", 1.5)),
+        log_level=str(lg.get("level", "INFO")).upper(),
+    )
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip().strip("\"'")
+        os.environ.setdefault(key.strip(), value)
+
+
+def validate(cfg: Config, token: str) -> list[str]:
+    problems: list[str] = []
+    if cfg.guild_id <= 0:
+        problems.append("discord.guild_id не задан")
+    if not cfg.watch_role_ids and not cfg.watch_user_ids:
+        problems.append("не заданы watch_role_ids/watch_user_ids — буду следить за всеми подряд")
+    if not cfg.dm_user_ids and not cfg.webhook_url and not (cfg.telegram_bot_token and cfg.telegram_chat_ids):
+        problems.append("некуда слать: заполни notify.dm_user_ids (или вебхук/телеграм)")
+    if not token:
+        problems.append("DISCORD_TOKEN пуст — открой .env и вставь токен alt-аккаунта")
+    if cfg.merge_window_seconds < 0:
+        problems.append("voice.merge_window_seconds не может быть отрицательным")
+    return problems
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Уведомления
+# ═════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Notification:
+    title: str
+    body: str
+    color: int = C_INFO
+    header: bool = False
+
+    def content(self) -> str:
+        head = f"## {self.title}" if self.header else self.title
+        return f"{head}\n{self.body}"
+
+    @property
+    def plain(self) -> str:
+        return f"{self.title}\n{self.body.replace('**', '')}"
+
+    def telegram_html(self) -> str:
+        """Текст для Telegram: **жирный** -> <b>, всё остальное экранируется."""
+
+        def fmt(text: str) -> str:
+            parts = text.split("**")
+            out = []
+            for index, part in enumerate(parts):
+                escaped = html_lib.escape(part)
+                out.append(f"<b>{escaped}</b>" if index % 2 else escaped)
+            return "".join(out)
+
+        head = f"<b>{html_lib.escape(self.title)}</b>"
+        return f"{head}\n{fmt(self.body)}"[:4000]
+
+    def webhook_payload(self) -> dict:
+        return {
+            "username": "Voice Watcher",
+            "embeds": [{"title": self.title, "description": self.body, "color": self.color}],
+            "allowed_mentions": {"parse": []},
+        }
+
+
+class Notifier:
+    """Очередь отправки: один воркер, пауза между сообщениями, дедуп канала ЛС."""
+
+    def __init__(self, cfg: Config, client: discord.Client) -> None:
+        self.cfg = cfg
+        self.client = client
+        self._queue: asyncio.Queue[Notification] = asyncio.Queue()
+        self._worker: Optional[asyncio.Task] = None
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._dm_channels: dict[int, discord.abc.Messageable] = {}
+        self._dm_lock = asyncio.Lock()
+
+    # ── жизненный цикл ──────────────────────────────────────────────────────
+    async def start(self) -> None:
+        self._worker = asyncio.create_task(self._run(), name="notifier")
+
+    async def stop(self) -> None:
+        if self._worker is not None:
+            await self.drain(timeout=40)
+            self._worker.cancel()
+            try:
+                await self._worker
+            except asyncio.CancelledError:
+                pass
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    async def drain(self, timeout: float = 60) -> None:
+        """Дождаться, пока очередь уведомлений опустеет."""
+        try:
+            await asyncio.wait_for(self._queue.join(), timeout=timeout)
+        except asyncio.TimeoutError:
+            log.warning("очередь уведомлений не опустела за %s с", timeout)
+
+    def send(self, notification: Notification) -> None:
+        self._queue.put_nowait(notification)
+
+    async def _run(self) -> None:
+        while True:
+            notification = await self._queue.get()
+            try:
+                await self._deliver(notification)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("не удалось отправить уведомление")
+            finally:
+                self._queue.task_done()
+            await asyncio.sleep(max(0.0, self.cfg.min_send_interval_seconds))
+
+    async def _deliver(self, notification: Notification) -> None:
+        targets: list[tuple[str, Any]] = []
+        if self.cfg.dm_user_ids:
+            targets.append(("ЛС", self._send_dm))
+        if self.cfg.webhook_url:
+            targets.append(("вебхук", self._send_webhook))
+        if self.cfg.telegram_bot_token and self.cfg.telegram_chat_ids:
+            targets.append(("telegram", self._send_telegram))
+
+        if not targets:
+            log.error("некуда слать: %s", notification.plain.splitlines()[0])
+            return
+
+        results = await asyncio.gather(
+            *(sender(notification) for _, sender in targets), return_exceptions=True
+        )
+        title = notification.plain.splitlines()[0]
+        for (label, _), result in zip(targets, results):
+            if isinstance(result, Exception):
+                log.error("%s: исключение — %s", label, result)
+            elif result:
+                log.info("отправлено (%s): %s", label, title)
+            else:
+                log.error("не доставлено (%s): %s", label, title)
+
+    # ── Discord ЛС ──────────────────────────────────────────────────────────
+    async def _dm_channel(self, user_id: int) -> discord.abc.Messageable:
+        async with self._dm_lock:
+            cached = self._dm_channels.get(user_id)
+            if cached is not None:
+                return cached
+            user = self.client.get_user(user_id) or await self.client.fetch_user(user_id)
+            channel = user.dm_channel or await user.create_dm()
+            self._dm_channels[user_id] = channel
+            return channel
+
+    async def _send_dm(self, notification: Notification) -> bool:
+        text = notification.content()
+        ok = False
+        for user_id in self.cfg.dm_user_ids:
+            for attempt in (1, 2):
+                try:
+                    channel = await self._dm_channel(user_id)
+                    await channel.send(text)
+                    ok = True
+                    break
+                except discord.Forbidden:
+                    log.error(
+                        "ЛС %s закрыты. Подружись с этим аккаунтом "
+                        "или включи «Принимать ЛС от участников серверов»",
+                        user_id,
+                    )
+                    self._dm_channels.pop(user_id, None)
+                    break
+                except discord.NotFound:
+                    self._dm_channels.pop(user_id, None)
+                    if attempt == 2:
+                        log.error("не удалось открыть ЛС с %s", user_id)
+                except discord.HTTPException as exc:
+                    if exc.status == 429 and attempt == 1:
+                        await asyncio.sleep(float(getattr(exc, "retry_after", 2)) + 0.5)
+                        continue
+                    log.error("HTTP %s при отправке в ЛС %s: %s", exc.status, user_id, exc)
+                    break
+        return ok
+
+    # ── вебхук / телеграм ───────────────────────────────────────────────────
+    async def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        return self._session
+
+    async def _post(self, label: str, url: str, payload: dict) -> bool:
+        try:
+            session = await self._http()
+            async with session.post(url, json=payload) as response:
+                if response.status >= 400:
+                    text = (await response.text())[:300]
+                    log.error("%s: HTTP %s — %s", label, response.status, text)
+                    return False
+                return True
+        except Exception as exc:
+            log.error("%s: сетевая ошибка — %s", label, exc)
+            return False
+
+    async def _send_webhook(self, notification: Notification) -> bool:
+        return await self._post("webhook", self.cfg.webhook_url, notification.webhook_payload())
+
+    async def _send_telegram(self, notification: Notification) -> bool:
+        url = f"https://api.telegram.org/bot{self.cfg.telegram_bot_token}/sendMessage"
+        text = notification.telegram_html()
+        ok = False
+        for chat_id in self.cfg.telegram_chat_ids:
+            payload = {
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            ok = await self._post("telegram", url, payload) or ok
+        return ok
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Вотчер
+# ═════════════════════════════════════════════════════════════════════════════
+
+@dataclass(frozen=True)
+class Actor:
+    id: int
+    name: str
+
+
+@dataclass
+class VoiceSnapshot:
+    channel_id: Optional[int] = None
+    stream: bool = False
+    video: bool = False
+
+
+@dataclass
+class PendingJoin:
+    channel_id: int
+    prev_channel_id: Optional[int]
+    kind: str  # "join" | "move"
+    task: asyncio.Task
+
+
+class Watcher:
+    def __init__(self, cfg: Config, notifier: Notifier, client: discord.Client) -> None:
+        self.cfg = cfg
+        self.notifier = notifier
+        self.client = client
+        self._states: dict[int, VoiceSnapshot] = {}
+        self._pending: dict[int, PendingJoin] = {}
+        self._last_sent: dict[tuple[int, str], float] = {}
+        self._guild: Optional[discord.Guild] = None
+
+    # ── фильтры ─────────────────────────────────────────────────────────────
+    def is_watched(self, member: discord.Member) -> bool:
+        cfg = self.cfg
+        if cfg.ignore_bots and member.bot:
+            return False
+        if member.id in cfg.ignore_user_ids:
+            return False
+        if member.id in cfg.watch_user_ids:
+            return True
+        if cfg.watch_role_ids:
+            return any(role.id in cfg.watch_role_ids for role in member.roles)
+        return not cfg.watch_user_ids
+
+    def channel_allowed(self, channel: Optional[discord.abc.GuildChannel]) -> bool:
+        if channel is None:
+            return False
+        if not isinstance(channel, discord.VoiceChannel):
+            return False
+        if channel.id in self.cfg.ignore_channel_ids:
+            return False
+        guild = channel.guild
+        if guild.afk_channel is not None and channel.id == guild.afk_channel.id:
+            return False
+        if not self.cfg.only_public:
+            return True
+        perms = channel.permissions_for(guild.default_role)
+        return bool(perms.view_channel and perms.connect)
+
+    # ── состояние ───────────────────────────────────────────────────────────
+    def seed(self, guild: discord.Guild) -> None:
+        self._guild = guild
+        self._states.clear()
+        for channel in guild.voice_channels:
+            for user_id, state in channel.voice_states.items():
+                self._states[user_id] = VoiceSnapshot(
+                    channel_id=channel.id,
+                    stream=bool(state.self_stream),
+                    video=bool(state.self_video),
+                )
+        log.info("снимок войса: %d участников в публичных/прочих каналах", len(self._states))
+
+    # ── обработка события ───────────────────────────────────────────────────
+    async def on_voice_state(self, member: discord.Member, before, after) -> None:
+        if member.guild.id != self.cfg.guild_id:
+            return
+
+        snapshot = self._states.setdefault(member.id, VoiceSnapshot())
+        prev_channel_id = snapshot.channel_id
+        channel_id = after.channel.id if after.channel is not None else None
+
+        stream_started = bool(after.self_stream) and not snapshot.stream
+        stream_stopped = snapshot.stream and not after.self_stream
+        camera_started = bool(after.self_video) and not snapshot.video
+        camera_stopped = snapshot.video and not after.self_video
+
+        snapshot.channel_id = channel_id
+        snapshot.stream = bool(after.self_stream)
+        snapshot.video = bool(after.self_video)
+
+        if not self.is_watched(member):
+            pending = self._pending.pop(member.id, None)
+            if pending is not None:
+                pending.task.cancel()
+            return
+
+        actor = Actor(member.id, member.display_name)
+
+        # 1. Перемещение по каналам -------------------------------------------
+        if prev_channel_id != channel_id:
+            if channel_id is None:
+                pending = self._pending.pop(member.id, None)
+                if pending is not None:
+                    pending.task.cancel()
+                if self.cfg.notify_leave and self.channel_allowed(before.channel):
+                    await self._emit(actor, "leave", before.channel.name, None)
+            elif prev_channel_id is None:
+                if self.channel_allowed(after.channel):
+                    self._schedule(actor, "join", after.channel, None)
+            else:
+                pending = self._pending.pop(member.id, None)
+                if pending is not None:
+                    pending.task.cancel()
+                if (
+                    self.cfg.notify_move
+                    and self.channel_allowed(after.channel)
+                    and self.channel_allowed(before.channel)
+                ):
+                    self._schedule(actor, "move", after.channel, before.channel)
+
+        # 2. Демка -------------------------------------------------------------
+        if stream_started and after.channel is not None and self.channel_allowed(after.channel):
+            pending = self._pending.pop(member.id, None)
+            if pending is not None and pending.channel_id == after.channel.id:
+                pending.task.cancel()
+                await self._emit_combined(actor, after.channel, pending)
+            elif self.cfg.notify_stream_start:
+                await self._emit(actor, "demo", after.channel.name, None)
+
+        if stream_stopped and self.cfg.notify_stream_stop and after.channel is not None:
+            await self._emit(actor, "demo_stop", after.channel.name, None)
+
+        # 3. Камера ------------------------------------------------------------
+        if camera_started and self.cfg.notify_camera and after.channel is not None:
+            await self._emit(actor, "camera", after.channel.name, None)
+        if camera_stopped and self.cfg.notify_camera and after.channel is not None:
+            await self._emit(actor, "camera_stop", after.channel.name, None)
+
+    # ── мерж join+демка ─────────────────────────────────────────────────────
+    def _schedule(
+        self,
+        actor: Actor,
+        kind: str,
+        channel: discord.VoiceChannel,
+        prev_channel: Optional[discord.abc.GuildChannel],
+    ) -> None:
+        old = self._pending.pop(actor.id, None)
+        if old is not None:
+            old.task.cancel()
+
+        delay = max(0.0, self.cfg.merge_window_seconds)
+        prev_name = prev_channel.name if prev_channel is not None else None
+
+        if delay == 0:
+            asyncio.create_task(self._emit(actor, kind, channel.name, prev_name))
+            return
+
+        task = asyncio.create_task(
+            self._flush_later(actor, kind, channel.id, channel.name, prev_name, delay)
+        )
+        self._pending[actor.id] = PendingJoin(
+            channel_id=channel.id,
+            prev_channel_id=prev_channel.id if prev_channel is not None else None,
+            kind=kind,
+            task=task,
+        )
+
+    async def _flush_later(
+        self,
+        actor: Actor,
+        kind: str,
+        channel_id: int,
+        channel_name: str,
+        prev_name: Optional[str],
+        delay: float,
+    ) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        pending = self._pending.get(actor.id)
+        if pending is not None and pending.task is asyncio.current_task():
+            self._pending.pop(actor.id, None)
+        await self._emit(actor, kind, channel_name, prev_name)
+
+    # ── отправка ────────────────────────────────────────────────────────────
+    def _cooldown_ok(self, key: tuple[int, str]) -> bool:
+        now = time.monotonic()
+        if key[1] == "move":
+            window = self.cfg.move_cooldown_seconds
+        elif key[1] in ("demo", "demo_stop", "camera", "camera_stop"):
+            window = self.cfg.stream_cooldown_seconds
+        else:
+            window = self.cfg.cooldown_seconds
+        last = self._last_sent.get(key)
+        if last is not None and now - last < window:
+            log.debug("кулдаун: %s", key)
+            return False
+        self._last_sent[key] = now
+        if len(self._last_sent) > 5000:
+            cutoff = now - max(window, 60) * 10
+            self._last_sent = {k: v for k, v in self._last_sent.items() if v >= cutoff}
+        return True
+
+    async def _emit(self, actor: Actor, kind: str, channel_name: str, prev_name: Optional[str]) -> None:
+        if kind == "move":
+            key = (actor.id, "move")
+        elif kind in ("demo", "demo_stop", "camera", "camera_stop"):
+            key = (actor.id, "stream")
+        else:
+            key = (actor.id, "voice")
+        if not self._cooldown_ok(key):
+            return
+        notification = build_notification(kind, actor.name, channel_name, prev_name)
+        if notification is not None:
+            log.info("%s", notification.plain.replace("\n", " | "))
+            self.notifier.send(notification)
+
+    async def _emit_combined(self, actor: Actor, channel: discord.VoiceChannel, pending: PendingJoin) -> None:
+        key = (actor.id, "stream")
+        if not self._cooldown_ok(key):
+            return
+        if pending.kind == "join":
+            body = f"**{actor.name}** зашёл в **#{channel.name}** и включил **демку**"
+        else:
+            prev_channel = (
+                self._guild.get_channel(pending.prev_channel_id)
+                if self._guild is not None and pending.prev_channel_id is not None
+                else None
+            )
+            prev = f"**#{prev_channel.name}** → " if prev_channel is not None else ""
+            body = f"**{actor.name}**: {prev}**#{channel.name}** и включил **демку**"
+        notification = Notification("🖥️ ДЕМКА — зашёл и включил", body, C_COMBINED, header=True)
+        log.info("%s", notification.plain.replace("\n", " | "))
+        self.notifier.send(notification)
+
+    # ── сводка при старте ───────────────────────────────────────────────────
+    async def send_startup_summary(self, guild: discord.Guild) -> None:
+        watched_rows: list[str] = []
+        other_rows: list[str] = []
+
+        for channel in guild.voice_channels:
+            if not self.channel_allowed(channel):
+                continue
+            for user_id, state in channel.voice_states.items():
+                member = guild.get_member(user_id)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(user_id)
+                    except Exception:
+                        member = None
+                watched = member is not None and self.is_watched(member)
+                name = member.display_name if member is not None else str(user_id)
+                marks = []
+                if state.self_stream:
+                    marks.append("🖥️ демка")
+                if state.self_video:
+                    marks.append("🎥 камера")
+                suffix = f" • {' '.join(marks)}" if marks else ""
+                row = f"<@{user_id}> (`{name}`) — **#{channel.name}**{suffix}"
+                (watched_rows if watched else other_rows).append(row)
+
+        if not watched_rows and not other_rows:
+            self.notifier.send(
+                Notification("🟢 Watcher запущен", "Публичные войсы сейчас пусты.", C_INFO, header=True)
+            )
+            return
+
+        lines = [
+            f"Сейчас в публичных войсах: **{len(watched_rows)}** под наблюдением, "
+            f"**{len(other_rows)}** остальных."
+        ]
+        if watched_rows:
+            lines.append("")
+            lines.append("**🎯 С ролью (наблюдаю):**")
+            lines.extend(watched_rows)
+        if other_rows:
+            lines.append("")
+            lines.append("**👥 Без роли:**")
+            lines.extend(other_rows)
+
+        chunks = chunk_lines(lines)
+        for index, chunk in enumerate(chunks):
+            title = "🟢 Watcher запущен" if index == 0 else "🟢 …продолжение"
+            self.notifier.send(Notification(title, chunk, C_INFO, header=True))
+
+    # ── тестовые сообщения ──────────────────────────────────────────────────
+    async def send_samples(self) -> None:
+        samples = [
+            Notification("🔊 В войсе", "**Тестовый ник** зашёл в **#general**", C_JOIN),
+            Notification("🔴 ДЕМКА", "**Тестовый ник** включил демку в **#general**", C_DEMO, header=True),
+            Notification(
+                "🖥️ ДЕМКА — зашёл и включил",
+                "**Тестовый ник** зашёл в **#general** и включил **демку**",
+                C_COMBINED,
+                header=True,
+            ),
+            Notification("↔️ Перешёл", "**Тестовый ник**: **#afk** → **#general**", C_MOVE),
+            Notification("✅ Проверка", "Если видишь это сообщение — связь работает.", C_INFO),
+        ]
+        for sample in samples:
+            self.notifier.send(sample)
+
+
+def build_notification(
+    kind: str, name: str, channel: str, prev: Optional[str] = None
+) -> Optional[Notification]:
+    if kind == "join":
+        return Notification("🔊 В войсе", f"**{name}** зашёл в **#{channel}**", C_JOIN)
+    if kind == "move":
+        return Notification("↔️ Перешёл", f"**{name}**: **#{prev}** → **#{channel}**", C_MOVE)
+    if kind == "leave":
+        return Notification("🚪 Вышел", f"**{name}** вышел из **#{channel}**", C_LEAVE)
+    if kind == "demo":
+        return Notification("🔴 ДЕМКА", f"**{name}** включил демку в **#{channel}**", C_DEMO, header=True)
+    if kind == "demo_stop":
+        return Notification("🖥️ Демка выключена", f"**{name}** выключил демку в **#{channel}**", C_MOVE)
+    if kind == "camera":
+        return Notification("🎥 Камера", f"**{name}** включил камеру в **#{channel}**", C_CAMERA)
+    if kind == "camera_stop":
+        return Notification("🎥 Камера выключена", f"**{name}** выключил камеру в **#{channel}**", C_MOVE)
+    return None
+
+
+def chunk_lines(lines: list[str], limit: int = 3500) -> list[str]:
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Режимы
+# ═════════════════════════════════════════════════════════════════════════════
+
+async def run(cfg: Config, token: str, mode: str) -> None:
+    client = discord.Client(chunk_guilds_at_startup=False)
+    notifier = Notifier(cfg, client)
+    watcher = Watcher(cfg, notifier, client)
+    state = {"ready": False}
+
+    @client.event
+    async def on_ready() -> None:
+        guild = client.get_guild(cfg.guild_id)
+        log.info("вошёл как %s (%s)", client.user, client.user.id if client.user else "?")
+
+        if guild is None:
+            log.error(
+                "аккаунт не состоит в сервере %s — проверь guild_id и что alt-аккаунт на сервере",
+                cfg.guild_id,
+            )
+        else:
+            log.info("сервер: %s (%s)", guild.name, guild.id)
+            watcher.seed(guild)
+
+        if mode == "check":
+            await do_check(client, cfg, watcher, guild)
+            await notifier.drain()
+            await client.close()
+            return
+
+        if mode == "test":
+            await watcher.send_samples()
+            if guild is not None:
+                await watcher.send_startup_summary(guild)
+            await notifier.drain()
+            await client.close()
+            return
+
+        if guild is not None and not state["ready"] and cfg.notify_current_on_start:
+            await watcher.send_startup_summary(guild)
+
+        state["ready"] = True
+        log.info("слежу за сервером, жду событий…")
+
+    @client.event
+    async def on_voice_state_update(member, before, after) -> None:
+        try:
+            await watcher.on_voice_state(member, before, after)
+        except Exception:
+            log.exception("ошибка обработки voice state")
+
+    @client.event
+    async def on_resumed() -> None:
+        guild = client.get_guild(cfg.guild_id)
+        if guild is not None:
+            watcher.seed(guild)
+            log.info("соединение восстановлено, снимок войса обновлён")
+
+    @client.event
+    async def on_disconnect() -> None:
+        log.warning("отключился от gateway, пробую переподключиться…")
+
+    await notifier.start()
+    try:
+        await client.start(token)
+    finally:
+        await notifier.stop()
+
+
+def print_settings(cfg: Config) -> None:
+    print()
+    print("=== Настройки ===")
+    print(f"  сервер:            {cfg.guild_id}")
+    print(f"  роли:              {sorted(cfg.watch_role_ids) or '—'}")
+    print(f"  пользователи:      {sorted(cfg.watch_user_ids) or '—'}")
+    print(f"  окно мержа:        {cfg.merge_window_seconds:g} с")
+    print(f"  только публичные:  {cfg.only_public}")
+    print(f"  ЛС:                {cfg.dm_user_ids or '—'}")
+    print(f"  telegram:          {'задан' if cfg.telegram_bot_token and cfg.telegram_chat_ids else '—'}")
+    print()
+
+
+async def do_check(
+    client: discord.Client,
+    cfg: Config,
+    watcher: Watcher,
+    guild: Optional[discord.Guild],
+) -> None:
+    print_settings(cfg)
+
+    if guild is None:
+        print("!! Аккаунт не на сервере — дальше проверять нечего.")
+        return
+
+    print(f"=== Сервер: {guild.name} ===")
+    if guild.me is not None:
+        perms = guild.me.guild_permissions
+        print(f"  аккаунт: {guild.me}  (view_channel={perms.view_channel})")
+    try:
+        await asyncio.wait_for(guild.chunk(cache=True), timeout=20)
+        print(f"  участников загружено: {len(guild.members)}")
+    except Exception as exc:
+        print(f"  ! не удалось догрузить участников: {exc}")
+
+    print()
+    print("=== Роли (id — имя) ===")
+    for role in sorted(guild.roles, key=lambda r: r.position, reverse=True):
+        mark = "  <-- наблюдаю" if role.id in cfg.watch_role_ids else ""
+        print(f"  {role.id}  {role.name}{mark}")
+
+    matched = [m for m in guild.members if watcher.is_watched(m)]
+    print()
+    print(f"=== Под фильтр попадает: {len(matched)} ===")
+    for member in matched[:40]:
+        print(f"  {member.id}  {member.display_name}")
+    if len(matched) > 40:
+        print(f"  … и ещё {len(matched) - 40}")
+
+    print()
+    print("=== Публичные войсы ===")
+    found = False
+    for channel in guild.voice_channels:
+        allowed = watcher.channel_allowed(channel)
+        if cfg.only_public and not allowed:
+            continue
+        found = True
+        people = ", ".join(
+            (guild.get_member(uid).display_name if guild.get_member(uid) else str(uid))
+            for uid in channel.voice_states
+        )
+        print(f"  #{channel.name} ({channel.id}){' [игнор]' if channel.id in cfg.ignore_channel_ids else ''}")
+        if people:
+            print(f"      сейчас: {people}")
+    if not found:
+        print("  (нет публичных войсов)")
+
+    print()
+    print("=== ЛС ===")
+    for user_id in cfg.dm_user_ids:
+        try:
+            user = await client.fetch_user(user_id)
+            channel = user.dm_channel or await user.create_dm()
+            print(f"  {user} ({user.id}) — ок, канал {channel.id}")
+        except discord.Forbidden:
+            print(f"  {user_id} — 403: подружись с аккаунтом или разреши ЛС с сервера")
+        except Exception as exc:
+            print(f"  {user_id} — ошибка: {exc}")
+
+    if cfg.webhook_url:
+        print("  вебхук: задан")
+
+    print()
+    print("=== Telegram ===")
+    await check_telegram(cfg)
+
+
+async def check_telegram(cfg: Config) -> None:
+    if not cfg.telegram_bot_token:
+        print("  не настроен")
+        return
+
+    base = f"https://api.telegram.org/bot{cfg.telegram_bot_token}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        try:
+            async with session.get(f"{base}/getMe") as response:
+                data = await response.json(content_type=None)
+        except Exception as exc:
+            print(f"  ошибка сети: {exc}")
+            return
+
+        if not data.get("ok"):
+            print(f"  токен не принят: {data.get('description')}")
+            return
+
+        me = data.get("result") or {}
+        print(f"  бот @{me.get('username')} — токен ок")
+
+        if not cfg.telegram_chat_ids:
+            print("  ! telegram_chat_ids не задан")
+            return
+
+        for chat_id in cfg.telegram_chat_ids:
+            try:
+                async with session.get(f"{base}/getChat", params={"chat_id": chat_id}) as response:
+                    info = await response.json(content_type=None)
+            except Exception as exc:
+                print(f"  чат {chat_id}: ошибка сети — {exc}")
+                continue
+
+            if info.get("ok"):
+                chat = info.get("result") or {}
+                title = chat.get("title") or chat.get("username") or chat.get("first_name") or chat_id
+                print(f"  чат {chat_id}: ок ({chat.get('type')}) — {title}")
+            else:
+                print(
+                    f"  чат {chat_id}: {info.get('description')} "
+                    "(если «chat not found» — открой бота и нажми /start)"
+                )
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Точка входа
+# ═════════════════════════════════════════════════════════════════════════════
+
+def setup_logging(level: str) -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    formatter = logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s", "%H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setLevel(getattr(logging, level, logging.INFO))
+    console.setFormatter(formatter)
+    root.addHandler(console)
+
+    try:
+        file_handler = logging.handlers.RotatingFileHandler(
+            BASE_DIR / "watcher.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s"))
+        root.addHandler(file_handler)
+    except OSError as exc:
+        log.warning("лог-файл недоступен (%s), пишу только в консоль", exc)
+
+    logging.getLogger("discord").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp").setLevel(logging.WARNING)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Discord voice watcher (selfbot)")
+    parser.add_argument("--config", default=str(BASE_DIR / "config.toml"))
+    parser.add_argument("--check", action="store_true", help="проверить токен, роль, каналы и ЛС")
+    parser.add_argument("--test", action="store_true", help="прислать тестовые уведомления")
+    parser.add_argument("--log-level", default=None)
+    args = parser.parse_args()
+
+    load_dotenv(BASE_DIR / ".env")
+
+    try:
+        cfg = load_config(Path(args.config))
+    except FileNotFoundError:
+        print(f"нет файла конфига: {args.config}")
+        return 2
+    except tomllib.TOMLDecodeError as exc:
+        print(f"ошибка в config.toml: {exc}")
+        return 2
+
+    if args.log_level:
+        cfg.log_level = args.log_level.upper()
+    setup_logging(cfg.log_level)
+
+    token = os.environ.get("DISCORD_TOKEN", "").strip()
+    mode = "check" if args.check else "test" if args.test else "run"
+
+    problems = validate(cfg, token)
+    for problem in problems:
+        (log.warning if mode != "run" else log.error)("проблема: %s", problem)
+
+    if mode == "check" and not token:
+        print_settings(cfg)
+        print("Токена нет — проверил только конфиг. Заполни .env и повтори --check.")
+        return 1 if problems else 0
+
+    if mode == "run" and problems:
+        log.error("исправь проблемы выше и запусти снова")
+        return 2
+
+    try:
+        asyncio.run(run(cfg, token, mode))
+    except KeyboardInterrupt:
+        log.info("остановлено пользователем")
+    except discord.LoginFailure:
+        log.error("Discord не принял токен: проверь DISCORD_TOKEN в .env")
+        return 3
+    except discord.HTTPException as exc:
+        log.error("Discord вернул ошибку: %s %s", exc.status, exc.text)
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
