@@ -262,6 +262,8 @@ class TelegramBridge:
         if poll:
             self._task = asyncio.create_task(self._poll(), name="telegram")
         log.info("telegram: подписчиков — %s", len(self._chats))
+        if not self._chats:
+            log.warning("telegram: пока никто не подписан — пусть напишут боту /start")
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -457,7 +459,7 @@ class Notifier:
             targets.append(("ЛС", self._send_dm))
         if self.cfg.webhook_url:
             targets.append(("вебхук", self._send_webhook))
-        if self.telegram is not None:
+        if self.telegram is not None and self.telegram.chat_ids:
             targets.append(("telegram", self._send_telegram))
 
         if not targets:
